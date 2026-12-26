@@ -1,0 +1,165 @@
+# A copy of the production database, taken every night.
+#
+# The API's own backup workflow lives in the private repository, where Actions is
+# metered. This copy runs here instead, where the minutes are free.
+#
+# Because this repository is public, the dump is encrypted before it leaves the
+# runner: an artifact here is a bag of bytes to anyone without BACKUP_KEY. The
+# key and the database password stay in this repository's secrets and are handed
+# to the tools through the environment, never on a command line.
+#
+# It fails loudly rather than keeping a bad copy: an empty dump, a dump with
+# fewer tables than the schema has, or a database that answers with no users is
+# an error, and the run turns red so it is noticed.
+name: Backup
+
+on:
+  schedule:
+    # 02:17 UTC every day - 04:17 in Cairo, after the working night.
+    - cron: '17 2 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: backup
+  cancel-in-progress: false
+
+jobs:
+  dump:
+    name: Dump the database
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    env:
+      DB_HOST: ${{ secrets.DB_HOST }}
+      DB_PORT: ${{ secrets.DB_PORT }}
+      DB_DATABASE: ${{ secrets.DB_DATABASE }}
+      DB_USERNAME: ${{ secrets.DB_USERNAME }}
+      # Read by the mysql client itself, so it is never a command-line argument.
+      MYSQL_PWD: ${{ secrets.DB_PASSWORD }}
+      BACKUP_KEY: ${{ secrets.BACKUP_KEY }}
+      MINIMUM_TABLES: '20'
+      MINIMUM_BYTES: '4000'
+
+    steps:
+      - name: Check the secrets are set
+        run: |
+          missing=0
+          for name in DB_HOST DB_PORT DB_DATABASE DB_USERNAME MYSQL_PWD BACKUP_KEY; do
+            if [ -z "${!name}" ]; then
+              echo "::error::Missing repository secret for $name - add it under Settings -> Secrets and variables -> Actions."
+              missing=1
+            fi
+          done
+          exit $missing
+
+      - name: Dump
+        run: |
+          set -o pipefail
+
+          file="rattel-$(date -u +%Y%m%dT%H%M%SZ).sql.gz"
+          echo "BACKUP_FILE=$file" >> "$GITHUB_ENV"
+
+          mysqldump \
+            --host="$DB_HOST" --port="$DB_PORT" --user="$DB_USERNAME" \
+            --protocol=TCP --ssl-mode=REQUIRED \
+            --single-transaction --quick --skip-lock-tables --no-tablespaces \
+            --set-gtid-purged=OFF --default-character-set=utf8mb4 \
+            --routines --triggers \
+            "$DB_DATABASE" | gzip -9 > "$file"
+
+          bytes=$(stat -c%s "$file")
+          echo "Wrote $file ($bytes bytes)"
+
+          if [ "$bytes" -lt "$MINIMUM_BYTES" ]; then
+            echo "::error::The dump is only $bytes bytes. An empty or truncated database is not a backup."
+            exit 1
+          fi
+
+          tables=$(gzip -dc "$file" | grep -c '^CREATE TABLE')
+          echo "Tables in the dump: $tables"
+
+          if [ "$tables" -lt "$MINIMUM_TABLES" ]; then
+            echo "::error::The dump holds $tables tables, fewer than the $MINIMUM_TABLES this schema has. Something was skipped."
+            exit 1
+          fi
+
+          gzip -dc "$file" > "${file%.gz}"
+
+          missing=0
+          for table in users tenants lessons invoices; do
+            if ! grep -q "^CREATE TABLE \`$table\`" "${file%.gz}"; then
+              echo "::error::The dump has no $table table."
+              missing=1
+            fi
+          done
+
+          if ! grep -q '^INSERT INTO' "${file%.gz}"; then
+            echo "::error::The dump has no rows in it at all."
+            missing=1
+          fi
+
+          rm -f "${file%.gz}"
+
+          if [ "$missing" -ne 0 ]; then
+            exit 1
+          fi
+
+          gzip -t "$file"
+
+      - name: Check the data is really in it
+        run: |
+          live_tables=$(mysql --host="$DB_HOST" --port="$DB_PORT" --user="$DB_USERNAME" --protocol=TCP --ssl-mode=REQUIRED --batch --skip-column-names \
+            -e "select count(*) from information_schema.tables where table_schema = '$DB_DATABASE'")
+
+          users=$(mysql --host="$DB_HOST" --port="$DB_PORT" --user="$DB_USERNAME" --protocol=TCP --ssl-mode=REQUIRED --batch --skip-column-names \
+            -e "select count(*) from \`$DB_DATABASE\`.\`users\`")
+
+          tenants=$(mysql --host="$DB_HOST" --port="$DB_PORT" --user="$DB_USERNAME" --protocol=TCP --ssl-mode=REQUIRED --batch --skip-column-names \
+            -e "select count(*) from \`$DB_DATABASE\`.\`tenants\`")
+
+          echo "Live database: $live_tables tables, $users users, $tenants academies"
+
+          if [ "$users" -lt 1 ] || [ "$tenants" -lt 1 ]; then
+            echo "::error::The database answers with $users users and $tenants academies. Refusing to keep a copy of nothing."
+            exit 1
+          fi
+
+          if ! gzip -dc "$BACKUP_FILE" | grep -q '^INSERT INTO `users`'; then
+            echo "::error::The dump has the users table but no rows in it."
+            exit 1
+          fi
+
+          {
+            echo "### Backup $BACKUP_FILE"
+            echo ""
+            echo "| | |"
+            echo "| --- | --- |"
+            echo "| Tables | $live_tables |"
+            echo "| Users | $users |"
+            echo "| Academies | $tenants |"
+            echo "| Size | $(du -h "$BACKUP_FILE" | cut -f1) |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # Public repository: the dump is encrypted here, before anything is kept.
+      - name: Encrypt it
+        run: |
+          openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt \
+            -in "$BACKUP_FILE" -out "$BACKUP_FILE.enc" -pass env:BACKUP_KEY
+
+          # Prove the file can be read back with the key before trusting it.
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 \
+            -in "$BACKUP_FILE.enc" -pass env:BACKUP_KEY | gzip -t
+
+          rm -f "$BACKUP_FILE"
+          echo "Encrypted to $BACKUP_FILE.enc ($(stat -c%s "$BACKUP_FILE.enc") bytes)"
+
+      - name: Keep it
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.BACKUP_FILE }}.enc
+          path: ${{ env.BACKUP_FILE }}.enc
+          retention-days: 30
+          if-no-files-found: error

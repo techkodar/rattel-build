@@ -1,0 +1,66 @@
+# The image Altare runs.
+#
+# Altare's Docker Apps run a prebuilt image, and the API's own repository cannot
+# build one while GitHub Actions is metered on private repositories. This public
+# repository builds it instead: the private code is checked out with a token from
+# the secrets store, so the product never appears here.
+name: Build the API image
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: api-image
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build and push to Docker Hub
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Check out the API
+        uses: actions/checkout@v4
+        with:
+          repository: techkodar/rattel-api
+          ref: main
+          token: ${{ secrets.RATTEL_API_TOKEN }}
+
+      - name: Note the commit being built
+        id: commit
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Sign in to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            docker.io/${{ secrets.DOCKERHUB_USERNAME }}/rattel-api:latest
+            docker.io/${{ secrets.DOCKERHUB_USERNAME }}/rattel-api:${{ steps.commit.outputs.sha }}
+
+      - name: Say what was published
+        run: |
+          {
+            echo "### Image published"
+            echo ""
+            echo "| | |"
+            echo "| --- | --- |"
+            echo "| API commit | ${{ steps.commit.outputs.sha }} |"
+            echo "| Tag | \`${{ secrets.DOCKERHUB_USERNAME }}/rattel-api:latest\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
